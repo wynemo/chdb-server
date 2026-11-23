@@ -36,15 +36,28 @@ git clone https://github.com/auxten/chdb-server.git
 make build
 ./chdb-server
 ```
+### Listen Address
+By default the server listens on `:8123` (the ClickHouse-compatible HTTP port). To use another port or bind to a specific interface, use the `-port` / `-listen` flags, or the `LISTEN_ADDR` environment variable:
+
+```bash
+./chdb-server -port 9000                  # listen on all interfaces, port 9000
+./chdb-server -listen 127.0.0.1:9000      # bind to localhost only
+./chdb-server -listen :9000               # same as -port 9000
+LISTEN_ADDR=9000 ./chdb-server            # via environment variable
+```
+
+`-port` takes precedence over `-listen`, which takes precedence over `LISTEN_ADDR`, which falls back to `:8123`.
+
 ### Session Path
 You can configure the server by setting the following environment variables before running the server:
 
 - DATA_PATH: Specifies the directory path for CHDB session data. Defaults to .chdb_data if not set.
+  - Also settable with the `-data-path` flag.
 
 ## Usage
 
 
-Open your browser and navigate to `http://localhost:8123` to start querying any data.
+Open your browser and navigate to `http://localhost:8123` (or the port you configured) to start querying any data.
 
 #### Create a new database
 

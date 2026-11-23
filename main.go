@@ -3,12 +3,15 @@ package main
 import (
 	"bytes"
 	"embed"
+	"flag"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,11 +27,39 @@ var (
 	path string
 )
 
+// defaultListen is the ClickHouse-compatible HTTP port, kept as the default so
+// existing clients that omit a port keep working.
+const defaultListen = ":8123"
+
 func init() {
 	path = os.Getenv("DATA_PATH")
 	if path == "" {
 		path = ".chdb_data"
 	}
+}
+
+// resolveListenAddr turns a user supplied port/address into a listen address
+// for net.Listen. Accepted forms are a bare port ("9000"), an address with a
+// port ("127.0.0.1:9000"), a host with a service name (":http"), or an empty
+// value meaning defaultListen. IPv6 addresses must use the bracketed form
+// ("[::1]:9000").
+func resolveListenAddr(s string) (string, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return defaultListen, nil
+	}
+	// A bare port: digits only, no host part.
+	if _, err := strconv.Atoi(s); err == nil {
+		if _, err := net.LookupPort("tcp", s); err != nil {
+			return "", fmt.Errorf("invalid port %q: %w", s, err)
+		}
+		return ":" + s, nil
+	}
+	// Anything else must already carry a host:port (or :service) part.
+	if _, _, err := net.SplitHostPort(s); err != nil {
+		return "", fmt.Errorf("invalid listen address %q (want PORT, HOST:PORT or :PORT): %w", s, err)
+	}
+	return s, nil
 }
 
 // formatClauseRe matches a "FORMAT <name>" clause (case-insensitive).
@@ -240,8 +271,30 @@ func main() {
 		}
 	})
 
-	log.Println("Listening on :8123")
-	log.Fatal(http.ListenAndServe(":8123", mux))
+	// Flags override the environment, which overrides the default, so the
+	// binary can be pointed at another port without environment plumbing.
+	listen := os.Getenv("LISTEN_ADDR")
+	flag.StringVar(&listen, "listen", listen, "listen address, e.g. 9000, 127.0.0.1:9000 or :9000 (env LISTEN_ADDR)")
+	port := flag.Int("port", 0, "listen port shortcut, overrides -listen when set")
+	dataPath := flag.String("data-path", path, "chDB session data directory (env DATA_PATH)")
+	flag.Parse()
+
+	if *dataPath != "" {
+		path = *dataPath
+	}
+	if *port != 0 {
+		if *port < 1 || *port > 65535 {
+			log.Fatalf("invalid -port %d: must be between 1 and 65535", *port)
+		}
+		listen = strconv.Itoa(*port)
+	}
+	addr, err := resolveListenAddr(listen)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	log.Printf("Listening on %s (data path %s)", addr, path)
+	log.Fatal(http.ListenAndServe(addr, mux))
 }
 
 // lz4FrameMagic is the LZ4 frame header (0x184D2204 little endian), which

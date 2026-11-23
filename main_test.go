@@ -156,3 +156,29 @@ print('ONECLIENT_OK', rows)
 	}
 	t.Logf("%s", out)
 }
+
+func TestResolveListenAddr(t *testing.T) {
+	ok := map[string]string{
+		"":               ":8123",
+		"9000":           ":9000",
+		" 9000 ":         ":9000",
+		"127.0.0.1:9000": "127.0.0.1:9000",
+		":0":             ":0",
+		"[::1]:9000":     "[::1]:9000",
+	}
+	for in, want := range ok {
+		got, err := resolveListenAddr(in)
+		if err != nil {
+			t.Errorf("resolveListenAddr(%q) unexpected error: %v", in, err)
+			continue
+		}
+		if got != want {
+			t.Errorf("resolveListenAddr(%q) = %q, want %q", in, got, want)
+		}
+	}
+	for _, in := range []string{"99999", "-1", "abc", "127.0.0.1"} {
+		if _, err := resolveListenAddr(in); err == nil {
+			t.Errorf("resolveListenAddr(%q) expected error, got none", in)
+		}
+	}
+}
