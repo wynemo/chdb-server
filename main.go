@@ -10,12 +10,15 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pierrec/lz4/v4"
+	"gopkg.in/natefinch/lumberjack.v2"
 )
 
 // Embedding the HTML file
@@ -30,6 +33,117 @@ var (
 // defaultListen is the ClickHouse-compatible HTTP port, kept as the default so
 // existing clients that omit a port keep working.
 const defaultListen = ":8123"
+
+// Log rotation settings. Files are named chdb-server-YYYY-MM-DD.log, so a new
+// file starts every day; within a day lumberjack splits them by size.
+const (
+	logPrefix     = "chdb-server"
+	logMaxSize    = 32 // megabytes per file
+	logMaxBackups = 5  // files kept per day
+	logMaxAge     = 7  // days to keep
+)
+
+// dateWriter writes to a log file whose name carries the current date. When
+// the date changes it switches to a fresh file, giving daily rotation on top
+// of lumberjack's size-based split.
+//
+// Several goroutines log concurrently (one per in-flight request), so the
+// date check and the swap are guarded by a mutex.
+type dateWriter struct {
+	mu   sync.Mutex
+	day  string
+	dir  string
+	path string
+	cur  *lumberjack.Logger
+}
+
+func newDateWriter(dir string) *dateWriter {
+	return &dateWriter{dir: dir}
+}
+
+// writerLocked returns the current day's file, opening a new one if the date
+// has rolled over. Callers hold w.mu.
+func (w *dateWriter) writerLocked() *lumberjack.Logger {
+	day := time.Now().Format("2006-01-02")
+	if w.cur != nil && day == w.day {
+		return w.cur
+	}
+	if w.cur != nil {
+		w.cur.Close()
+	}
+	w.day = day
+	w.path = filepath.Join(w.dir, fmt.Sprintf("%s-%s.log", logPrefix, day))
+	w.cur = &lumberjack.Logger{
+		Filename:   w.path,
+		MaxSize:    logMaxSize,
+		MaxBackups: logMaxBackups,
+		MaxAge:     logMaxAge,
+		Compress:   true,
+	}
+	w.pruneOldLocked()
+	return w.cur
+}
+
+// pruneOldLocked deletes date-named logs older than logMaxAge. lumberjack only
+// ages out the backups it rotates itself, so whole days of logs would otherwise
+// accumulate forever. Callers hold w.mu.
+func (w *dateWriter) pruneOldLocked() {
+	entries, err := os.ReadDir(w.dir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().AddDate(0, 0, -logMaxAge)
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasPrefix(name, logPrefix+"-") || !strings.HasSuffix(name, ".log") {
+			continue
+		}
+		day, err := time.Parse("2006-01-02", strings.TrimSuffix(strings.TrimPrefix(name, logPrefix+"-"), ".log"))
+		if err != nil {
+			continue
+		}
+		if day.Before(cutoff) {
+			path := filepath.Join(w.dir, name)
+			if path != w.path {
+				os.Remove(path)
+			}
+		}
+	}
+}
+
+func (w *dateWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.writerLocked().Write(p)
+}
+
+func (w *dateWriter) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.cur == nil {
+		return nil
+	}
+	err := w.cur.Close()
+	w.cur = nil
+	return err
+}
+
+// setupLogging points the standard logger at the daily, size-capped log files
+// in the current directory.
+func setupLogging() (io.Closer, error) {
+	dir, err := os.Getwd()
+	if err != nil {
+		return nil, fmt.Errorf("resolve log directory: %w", err)
+	}
+	w := newDateWriter(dir)
+	// Create the first file now so startup fails loudly on an unwritable
+	// directory instead of at the first log line.
+	if err := w.writerLocked().Rotate(); err != nil {
+		return nil, fmt.Errorf("open log file in %q: %w", dir, err)
+	}
+	log.SetOutput(w)
+	return w, nil
+}
 
 func init() {
 	path = os.Getenv("DATA_PATH")
@@ -209,18 +323,26 @@ func (s *server) handleRootPost(w http.ResponseWriter, r *http.Request) {
 	log.Printf("Query: %s [format=%s] [data=%d bytes]\n", query, format, len(rowData))
 
 	if len(rowData) > 0 {
+		start := time.Now()
 		if err := s.insertRows(database, connQuery, format, rowData); err != nil {
+			log.Printf("Insert failed after %v: %v", time.Since(start), err)
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		el := time.Since(start)
+		log.Printf("Insert done in %v: %d bytes, %.2f MB/s", el, len(rowData),
+			float64(len(rowData))/1e6/el.Seconds())
 		return
 	}
 
+	start := time.Now()
 	output, err := s.queryWithParams(query, format, params)
 	if err != nil {
+		log.Printf("Query failed after %v: %v", time.Since(start), err)
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	log.Printf("Query done in %v: %d bytes out", time.Since(start), len(output))
 	// Native (binary) formats must be written verbatim.
 	if _, err := w.Write(output); err != nil {
 		log.Printf("Error writing response: %v", err)
@@ -278,6 +400,12 @@ func main() {
 	port := flag.Int("port", 0, "listen port shortcut, overrides -listen when set")
 	dataPath := flag.String("data-path", path, "chDB session data directory (env DATA_PATH)")
 	flag.Parse()
+
+	logOut, err := setupLogging()
+	if err != nil {
+		log.Fatalf("%v", err)
+	}
+	defer logOut.Close()
 
 	if *dataPath != "" {
 		path = *dataPath

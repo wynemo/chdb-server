@@ -19,3 +19,7 @@
 
 # Go workspace file
 go.work
+
+# server logs (chdb-server-YYYY-MM-DD.log and rotated/compressed variants)
+chdb-server-*.log
+chdb-server-*.log.*
