@@ -260,6 +260,11 @@ func newServer(path string) *server {
 }
 
 func (s *server) handleRootPost(w http.ResponseWriter, r *http.Request) {
+	// Phase timing: the request body can be many MB, and the existing "Insert
+	// done" log only covers the chDB write. Everything before it (socket read,
+	// decompress, string copy, regex) was invisible, so record each phase to
+	// show where a slow request actually spends its time.
+	tReq := time.Now()
 	query := r.URL.Query().Get("query")
 	format := r.URL.Query().Get("default_format")
 	if format == "" {
@@ -275,15 +280,22 @@ func (s *server) handleRootPost(w http.ResponseWriter, r *http.Request) {
 	}
 	var body string
 	var bodyBytes []byte
+	var tRead, tDecompress time.Duration
+	var rawLen int
 	if r.Body != nil {
-		b, err := io.ReadAll(r.Body)
+		b, err := readBodyWithProgress(r, tReq)
 		if err != nil {
 			http.Error(w, "Error reading request body", http.StatusBadRequest)
 			return
 		}
+		rawLen = len(b)
+		tRead = time.Since(tReq)
+		tDec := time.Now()
 		bodyBytes = decompressBody(r.Header.Get("Content-Encoding"), b)
+		tDecompress = time.Since(tDec)
 		body = string(bodyBytes)
 	}
+	tParse := time.Now()
 	// The body either carries SQL or, for inserts, the raw row data. Row bytes
 	// must never be whitespace-collapsed, so detect that shape first and only
 	// fold the body when it is plain SQL.
@@ -320,6 +332,7 @@ func (s *server) handleRootPost(w http.ResponseWriter, r *http.Request) {
 	if database != "" {
 		query = "USE " + database + "; " + query
 	}
+	parseDur := time.Since(tParse)
 	log.Printf("Query: %s [format=%s] [data=%d bytes]\n", query, format, len(rowData))
 
 	if len(rowData) > 0 {
@@ -332,6 +345,9 @@ func (s *server) handleRootPost(w http.ResponseWriter, r *http.Request) {
 		el := time.Since(start)
 		log.Printf("Insert done in %v: %d bytes, %.2f MB/s", el, len(rowData),
 			float64(len(rowData))/1e6/el.Seconds())
+		log.Printf("Insert phases: read=%.1fms decompress=%.1fms parse=%.1fms insert=%.1fms total=%.1fms raw=%d decoded=%d",
+			float64(tRead)/1e6, float64(tDecompress)/1e6, float64(parseDur)/1e6,
+			float64(el)/1e6, float64(time.Since(tReq))/1e6, rawLen, len(rowData))
 		return
 	}
 
@@ -423,6 +439,60 @@ func main() {
 
 	log.Printf("Listening on %s (data path %s)", addr, path)
 	log.Fatal(http.ListenAndServe(addr, mux))
+}
+
+// readBodyWithProgress reads the whole request body while sampling how the
+// bytes arrive. A slow request is often slow before any query runs: the client
+// uploads tens of MB over a real network, and io.ReadAll only reports the total
+// wait. Sampling every 500ms tells whether the transfer is a steady bandwidth
+// ceiling or stalls, which points at the network vs. the client's send pacing.
+func readBodyWithProgress(r *http.Request, start time.Time) ([]byte, error) {
+	var mu sync.Mutex
+	var received int64
+	done := make(chan struct{})
+	go func() {
+		t := time.NewTicker(500 * time.Millisecond)
+		defer t.Stop()
+		lastN := int64(0)
+		lastT := start
+		for {
+			select {
+			case now := <-t.C:
+				mu.Lock()
+				n := received
+				mu.Unlock()
+				dt := now.Sub(lastT).Seconds()
+				rate := 0.0
+				if dt > 0 {
+					rate = float64(n-lastN) / dt / 1e6
+				}
+				log.Printf("Read progress: %d bytes total, %.2f MB/s (last 500ms)", n, rate)
+				lastN, lastT = n, now
+			case <-done:
+				return
+			}
+		}
+	}()
+	rc := &countingReader{r: r.Body, n: &received, mu: &mu}
+	b, err := io.ReadAll(rc)
+	close(done)
+	return b, err
+}
+
+type countingReader struct {
+	r  io.Reader
+	n  *int64
+	mu *sync.Mutex
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if n > 0 {
+		c.mu.Lock()
+		*c.n += int64(n)
+		c.mu.Unlock()
+	}
+	return n, err
 }
 
 // lz4FrameMagic is the LZ4 frame header (0x184D2204 little endian), which
